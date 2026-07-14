@@ -1,0 +1,432 @@
+#config.py
+import os
+import numpy as np
+
+H36M_ROOT = "dataset/"
+SUBJECTS_TRAIN = ["S1", "S5", "S6", "S7", "S8"]
+SUBJECTS_TEST = ["S9", "S11"]
+
+JOINT_NAMES = [
+    "Pelvis", "RHip", "RKnee", "RAnkle", "LHip", "LKnee", "LAnkle",
+    "Spine1", "Neck", "Head", "Site", "LShoulder", "LElbow", "LWrist",
+    "RShoulder", "RElbow", "RWrist"
+]
+
+SKELETON_EDGES = [
+    (0, 1), (1, 2), (2, 3),        # Правая нога
+    (0, 4), (4, 5), (5, 6),        # Левая нога
+    (0, 7), (7, 8), (8, 9), (9, 10), # Позвоночник и голова
+    (8, 11), (11, 12), (12, 13),   # Левая рука
+    (8, 14), (14, 15), (15, 16)    # Правая рука
+]
+
+CAMERA_IDS = [54138969, 55011271, 58860488, 60457274]
+
+
+#camera_utils.py
+import numpy as np
+import cv2
+from typing import Dict, Tuple, List
+
+class Camera:
+    def __init__(self, R: np.ndarray, T: np.ndarray, f: np.ndarray, c: np.ndarray, k: np.ndarray, p: np.ndarray):
+        self.R = np.array(R, dtype=np.float64).reshape(3, 3)
+        self.T = np.array(T, dtype=np.float64).reshape(3, 1)
+        
+        self.fx, self.fy = f[0], f[1]
+        self.cx, self.cy = c[0], c[1]
+        self.K = np.array([
+            [self.fx, 0.0,     self.cx],
+            [0.0,     self.fy, self.cy],
+            [0.0,     0.0,     1.0    ]
+        ], dtype=np.float64)
+        
+        self.dist_coeffs = np.array([k[0], k[1], p[0], p[1], k[2]], dtype=np.float64)
+        
+        self.RT = np.hstack((self.R, self.T))
+        self.P = self.K @ self.RT
+
+    def undistort_points(self, points_2d: np.ndarray) -> np.ndarray:
+        if points_2d.shape[0] == 0:
+            return points_2d
+        pts = points_2d.reshape(-1, 1, 2).astype(np.float64)
+        undistorted = cv2.undistortPoints(pts, self.K, self.dist_coeffs, P=self.K)
+        return undistorted.reshape(-1, 2)
+
+    def project_3d_to_2d(self, points_3d: np.ndarray) -> np.ndarray:
+        rvec, _ = cv2.Rodrigues(self.R)
+        proj_2d, _ = cv2.projectPoints(points_3d, rvec, self.T, self.K, self.dist_coeffs)
+        return proj_2d.reshape(-1, 2)
+
+def get_projection_matrices(cameras: List[Camera]) -> List[np.ndarray]:
+    return [cam.P for cam in cameras]
+
+
+#triangulation.py
+import numpy as np
+from typing import List, Tuple
+
+def triangulate_point_dlt(projection_matrices: List[np.ndarray], points_2d: np.ndarray, confidences: np.ndarray = None) -> np.ndarray:
+    num_views = len(projection_matrices)
+    if confidences is None:
+        confidences = np.ones(num_views)
+        
+    A = np.zeros((2 * num_views, 4), dtype=np.float64)
+    
+    for i in range(num_views):
+        P = projection_matrices[i]
+        u, v = points_2d[i, 0], points_2d[i, 1]
+        weight = confidences[i]
+        
+        A[2 * i]     = weight * (u * P[2, :] - P[0, :])
+        A[2 * i + 1] = weight * (v * P[2, :] - P[1, :])
+        
+    _, _, Vt = np.linalg.svd(A)
+    X_homo = Vt[-1]
+    
+    return X_homo[:3] / X_homo[3]
+
+def triangulate_multiview_sequence(cameras: List[any], poses_2d: np.ndarray, conf_2d: np.ndarray = None) -> np.ndarray:
+    T, N, J, _ = poses_2d.shape
+    poses_3d = np.zeros((T, J, 3), dtype=np.float64)
+    proj_matrices = [cam.P for cam in cameras]
+    
+    undist_poses = np.zeros_like(poses_2d)
+    for n in range(N):
+        for t in range(T):
+            undist_poses[t, n] = cameras[n].undistort_points(poses_2d[t, n])
+            
+    for t in range(T):
+        for j in range(J):
+            pts = undist_poses[t, :, j, :]
+            weights = conf_2d[t, :, j] if conf_2d is not None else None
+            
+            valid_mask = weights > 0.05 if weights is not None else np.ones(N, dtype=bool)
+            if np.sum(valid_mask) < 2:
+                continue
+                
+            valid_P = [proj_matrices[i] for i in range(N) if valid_mask[i]]
+            valid_pts = pts[valid_mask]
+            valid_w = weights[valid_mask] if weights is not None else None
+            
+            poses_3d[t, j] = triangulate_point_dlt(valid_P, valid_pts, valid_w)
+            
+    return poses_3d
+
+
+#pose2d_detector.py
+import numpy as np
+import cv2
+import mediapipe as mp
+from typing import Tuple, Dict
+
+class Pose2DDetector:
+    def __init__(self, min_detection_confidence: float = 0.5):
+        self.mp_pose = mp.solutions.pose
+        self.detector = self.mp_pose.Pose(
+            static_image_mode=False,
+            model_complexity=2,
+            min_detection_confidence=min_detection_confidence
+        )
+        
+        self.mp_to_h36m = {
+            0: 23, 1: 24, 2: 26, 3: 28,   # Правая нога
+            4: 23, 5: 23, 6: 25, 7: 27,   # Левая нога
+            9: 0,                           # Голова
+            11: 12, 12: 14, 13: 16,         # Правая рука
+            14: 11, 15: 13, 16: 15          # Левая рука
+        }
+
+    def detect(self, image_bgr: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        h, w, _ = image_bgr.shape
+        image_rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
+        results = self.detector.process(image_rgb)
+        
+        kpts = np.zeros((17, 2), dtype=np.float64)
+        confs = np.zeros(17, dtype=np.float64)
+        
+        if not results.pose_landmarks:
+            return kpts, confs
+            
+        lmks = results.pose_landmarks.landmark
+        
+        for h36m_idx, mp_idx in self.mp_to_h36m.items():
+            kpts[h36m_idx] = [lmks[mp_idx].x * w, lmks[mp_idx].y * h]
+            confs[h36m_idx] = lmks[mp_idx].visibility
+            
+        hip_r, hip_l = lmks[24], lmks[23]
+        kpts[0] = [(hip_r.x + hip_l.x) * 0.5 * w, (hip_r.y + hip_l.y) * 0.5 * h]
+        confs[0] = min(hip_r.visibility, hip_l.visibility)
+        
+        shoulder_mid = [(lmks[12].x + lmks[11].x) * 0.5 * w, (lmks[12].y + lmks[11].y) * 0.5 * h]
+        kpts[8] = shoulder_mid # Neck
+        confs[8] = min(lmks[12].visibility, lmks[11].visibility)
+        kpts[7] = (kpts[0] + kpts[8]) * 0.5 # Spine1
+        confs[7] = min(confs[0], confs[8])
+        
+        return kpts, confs
+
+
+#visualizer.py
+import numpy as np
+import matplotlib.pyplot as plt
+from mpl_toolkits.mplot3d import Axes3D
+import matplotlib.animation as animation
+import open3d as o3d
+from typing import List, Tuple
+import config
+
+def plot_3d_skeleton_matplotlib(pose_3d: np.ndarray, pose_gt: np.ndarray = None, title: str = "3D Skeleton Reconstruction"):
+    fig = plt.figure(figsize=(10, 8))
+    ax = fig.add_subplot(111, projection='3d')
+    
+    for edge in config.SKELETON_EDGES:
+        p1, p2 = pose_3d[edge[0]], pose_3d[edge[1]]
+        ax.plot([p1[0], p2[0]], [p1[1], p2[1]], [p1[2], p2[2]], c='b', lw=2, label="Pred" if edge == config.SKELETON_EDGES[0] else "")
+    ax.scatter(pose_3d[:, 0], pose_3d[:, 1], pose_3d[:, 2], c='r', s=30)
+    
+    if pose_gt is not None:
+        for edge in config.SKELETON_EDGES:
+            p1, p2 = pose_gt[edge[0]], pose_gt[edge[1]]
+            ax.plot([p1[0], p2[0]], [p1[1], p2[1]], [p1[2], p2[2]], c='g', lw=1.5, ls='--', label="True" if edge == config.SKELETON_EDGES[0] else "")
+            
+    max_range = np.array([pose_3d[:, 0].max()-pose_3d[:, 0].min(), 
+                          pose_3d[:, 1].max()-pose_3d[:, 1].min(), 
+                          pose_3d[:, 2].max()-pose_3d[:, 2].min()]).max() / 2.0
+    mid_x = (pose_3d[:, 0].max()+pose_3d[:, 0].min()) * 0.5
+    mid_y = (pose_3d[:, 1].max()+pose_3d[:, 1].min()) * 0.5
+    mid_z = (pose_3d[:, 2].max()+pose_3d[:, 2].min()) * 0.5
+    ax.set_xlim(mid_x - max_range, mid_x + max_range)
+    ax.set_ylim(mid_y - max_range, mid_y + max_range)
+    ax.set_zlim(mid_z - max_range, mid_z + max_range)
+    
+    ax.set_xlabel("X (mm)"); ax.set_ylabel("Y (mm)"); ax.set_zlabel("Z (mm)")
+    ax.set_title(title)
+    ax.legend()
+    plt.show()
+
+def render_open3d_sequence(poses_sequence: np.ndarray, fps: int = 30):
+    vis = o3d.visualization.Visualizer()
+    vis.create_window(window_name="Multi-view MoCap Open3D Visualizer", width=1024, height=768)
+    
+    points = o3d.geometry.PointCloud()
+    points.points = o3d.utility.Vector3dVector(poses_sequence[0])
+    points.paint_uniform_color([1.0, 0.0, 0.0])
+    
+    lines = o3d.geometry.LineSet()
+    lines.points = o3d.utility.Vector3dVector(poses_sequence[0])
+    lines.lines = o3d.utility.Vector2iVector(config.SKELETON_EDGES)
+    lines.paint_uniform_color([0.0, 0.5, 1.0])
+    
+    vis.add_geometry(points)
+    vis.add_geometry(lines)
+    
+    for t in range(poses_sequence.shape[0]):
+        current_pose = poses_sequence[t]
+        points.points = o3d.utility.Vector3dVector(current_pose)
+        lines.points = o3d.utility.Vector3dVector(current_pose)
+        
+        vis.update_geometry(points)
+        vis.update_geometry(lines)
+        vis.poll_events()
+        vis.update_renderer()
+        
+    vis.destroy_window()
+
+
+#evaluation.py
+import numpy as np
+
+def compute_mpjpe(predicted: np.ndarray, target: np.ndarray) -> float:
+    errors = np.linalg.norm(predicted - target, axis=-1)
+    return float(np.mean(errors))
+
+def procrustes_align(S1: np.ndarray, S2: np.ndarray) -> np.ndarray:
+    mu1 = np.mean(S1, axis=0)
+    mu2 = np.mean(S2, axis=0)
+    X0 = S1 - mu1
+    Y0 = S2 - mu2
+    
+    norm1 = np.linalg.norm(X0)
+    norm2 = np.linalg.norm(Y0)
+    
+    if norm1 == 0 or norm2 == 0:
+        return S1
+        
+    X0 /= norm1
+    Y0 /= norm2
+    
+    A = X0.T @ Y0
+    U, s, Vt = np.linalg.svd(A)
+    R = U @ Vt
+    
+    if np.linalg.det(R) < 0:
+        Vt[-1, :] *= -1
+        R = U @ Vt
+        
+    traceTA = np.sum(s)
+    scale = traceTA * (norm2 / norm1)
+    
+    return scale * (S1 - mu1) @ R + mu2
+
+def compute_p_mpjpe(predicted: np.ndarray, target: np.ndarray) -> float:
+    T, J, _ = target.shape
+    aligned_pred = np.zeros_like(predicted)
+    for t in range(T):
+        aligned_pred[t] = procrustes_align(predicted[t], target[t])
+    return compute_mpjpe(aligned_pred, target)
+
+
+#01_calibration_demo.ipynb
+import numpy as np
+import cv2
+import matplotlib.pyplot as plt
+import config
+from camera_utils import Camera
+from evaluation import compute_mpjpe
+
+
+
+def create_synthetic_h36m_cameras():
+    cameras = []
+    radius = 3500.0
+    for i, angle_deg in enumerate([0, 90, 180, 270]):
+        angle = np.deg2rad(angle_deg)
+        cam_pos = np.array([radius * np.cos(angle), radius * np.sin(angle), 1200.0])
+        target = np.array([0.0, 0.0, 1000.0])
+        
+        forward = (target - cam_pos); forward /= np.linalg.norm(forward)
+        right = np.cross(np.array([0, 0, 1]), forward); right /= np.linalg.norm(right)
+        up = np.cross(forward, right)
+        R = np.vstack((right, up, forward))
+        T = -R @ cam_pos
+        
+        f = np.array([1145.0, 1143.0])
+        c = np.array([500.0, 500.0])
+        k = np.array([-0.2, 0.08, -0.01])
+        p = np.array([0.001, -0.001])
+        
+        cameras.append(Camera(R, T, f, c, k, p))
+    return cameras
+
+cameras = create_synthetic_h36m_cameras()
+
+
+
+test_pose_3d = np.array([
+    [0, 0, 900], [100, 0, 850], [120, 0, 450], [100, 0, 50],   # Правая нога
+    [-100, 0, 850], [-120, 0, 450], [-100, 0, 50],             # Левая нога
+    [0, 0, 1100], [0, 0, 1400], [0, 0, 1600], [0, 0, 1700],    # Позвоночник и голова
+    [150, 0, 1400], [250, 0, 1100], [250, 0, 800],             # Левая рука
+    [-150, 0, 1400], [-250, 0, 1100], [-250, 0, 800]           # Правая рука
+], dtype=np.float64)
+
+fig, axes = plt.subplots(2, 2, figsize=(10, 10))
+for i, cam in enumerate(cameras):
+    ax = axes[i // 2, i % 2]
+    pts_2d = cam.project_3d_to_2d(test_pose_3d)
+    
+    for edge in config.SKELETON_EDGES:
+        p1, p2 = pts_2d[edge[0]], pts_2d[edge[1]]
+        ax.plot([p1[0], p2[0]], [p1[1], p2[1]], 'r-', lw=2)
+    ax.scatter(pts_2d[:, 0], pts_2d[:, 1], c='b', s=20)
+    ax.set_title(f"Ракурс камеры {i+1} (Azimuth {i*90}°)")
+    ax.set_xlim(0, 1000); ax.set_ylim(1000, 0)
+    
+plt.tight_layout()
+plt.show()
+
+
+
+#02_multiview_eval.ipynb
+import numpy as np
+import config
+from camera_utils import Camera
+from triangulation import triangulate_multiview_sequence
+from evaluation import compute_mpjpe, compute_p_mpjpe
+from visualizer import plot_3d_skeleton_matplotlib
+import matplotlib.pyplot as plt
+import cv2
+
+
+
+def create_synthetic_h36m_cameras():
+    cameras = []
+    radius = 3500.0
+    for i, angle_deg in enumerate([0, 90, 180, 270]):
+        angle = np.deg2rad(angle_deg)
+        cam_pos = np.array([radius * np.cos(angle), radius * np.sin(angle), 1200.0])
+        target = np.array([0.0, 0.0, 1000.0])
+        
+        forward = (target - cam_pos); forward /= np.linalg.norm(forward)
+        right = np.cross(np.array([0, 0, 1]), forward); right /= np.linalg.norm(right)
+        up = np.cross(forward, right)
+        R = np.vstack((right, up, forward))
+        T = -R @ cam_pos
+        
+        f = np.array([1145.0, 1143.0])
+        c = np.array([500.0, 500.0])
+        k = np.array([-0.2, 0.08, -0.01])
+        p = np.array([0.001, -0.001])
+        
+        cameras.append(Camera(R, T, f, c, k, p))
+    return cameras
+
+cameras = create_synthetic_h36m_cameras()
+
+
+
+num_frames = 100
+num_joints = 17
+num_views = len(cameras)
+
+test_pose_3d = np.array([
+    [0, 0, 900], [100, 0, 850], [120, 0, 450], [100, 0, 50],   # Правая нога
+    [-100, 0, 850], [-120, 0, 450], [-100, 0, 50],             # Левая нога
+    [0, 0, 1100], [0, 0, 1400], [0, 0, 1600], [0, 0, 1700],    # Позвоночник и голова
+    [150, 0, 1400], [250, 0, 1100], [250, 0, 800],             # Левая рука
+    [-150, 0, 1400], [-250, 0, 1100], [-250, 0, 800]           # Правая рука
+], dtype=np.float64)
+
+t_arr = np.linspace(0, 4 * np.pi, num_frames)
+gt_sequence_3d = np.zeros((num_frames, num_joints, 3), dtype=np.float64)
+
+for t_idx, t_val in enumerate(t_arr):
+    pose = test_pose_3d.copy()
+    pose[2, 2] += 50 * np.sin(t_val)
+    pose[5, 2] += 50 * np.sin(t_val + np.pi)
+    gt_sequence_3d[t_idx] = pose
+
+
+
+noise_sigma_pixels = 3.5
+poses_2d_noisy = np.zeros((num_frames, num_views, num_joints, 2), dtype=np.float64)
+confidences = np.ones((num_frames, num_views, num_joints), dtype=np.float64)
+
+for t_idx in range(num_frames):
+    for c_idx, cam in enumerate(cameras):
+        proj_2d = cam.project_3d_to_2d(gt_sequence_3d[t_idx])
+        noise = np.random.normal(0, noise_sigma_pixels, size=proj_2d.shape)
+        poses_2d_noisy[t_idx, c_idx] = proj_2d + noise
+
+
+
+reconstructed_3d = triangulate_multiview_sequence(cameras, poses_2d_noisy, confidences)
+reconstructed_3d.shape
+
+
+
+mpjpe_error = compute_mpjpe(reconstructed_3d, gt_sequence_3d)
+p_mpjpe_error = compute_p_mpjpe(reconstructed_3d, gt_sequence_3d)
+
+print(f"MPJPE:      {mpjpe_error/10.0:.2f} см")
+print(f"P-MPJPE:    {p_mpjpe_error/10.0:.2f} см")
+
+
+
+frame_to_visualize = num_frames // 2
+plot_3d_skeleton_matplotlib(
+    reconstructed_3d[frame_to_visualize], 
+    gt_sequence_3d[frame_to_visualize], 
+    title=f"Кадр {frame_to_visualize}: Сравнение предсказания (Синий) и изначального скелета (Зеленый)"
+)
